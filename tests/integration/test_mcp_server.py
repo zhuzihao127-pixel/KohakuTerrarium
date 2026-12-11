@@ -25,6 +25,23 @@ from kohakuterrarium.testing.llm import ScriptedLLM, ScriptEntry
 from tests.helpers.waiting import wait_until_sync
 
 
+def _job_until(release: Path, then: str) -> str:
+    """Code for a job that runs until the test creates ``release``, then runs ``then``.
+
+    A fixed sleep can end between two MCP calls on a slow runner. The deadline
+    only stops a job whose test failed before releasing it.
+    """
+    return (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"release = Path({str(release)!r})\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not release.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(.01)\n"
+        f"{then}\n"
+    )
+
+
 @pytest.mark.xdist_group("mcp-subprocess")
 class TestMCPServer:
     @pytest.mark.timeout(300)
@@ -953,12 +970,11 @@ class TestMCPServer:
                             assert (await call(query, {"job_id": "nonexistent"}))[
                                 0
                             ].isError
+                        release = tmp_path / "promoted-release"
                         direct = asyncio.create_task(
                             call(
                                 "python",
-                                {
-                                    "code": "import time; time.sleep(.5); print('promoted once')"
-                                },
+                                {"code": _job_until(release, "print('promoted once')")},
                             )
                         )
                         for _ in range(100):
@@ -975,6 +991,7 @@ class TestMCPServer:
                             "promoted"
                         ]
                         assert (await direct)[1]["job_id"] == job_id
+                        release.touch()
                         assert (await call("job_wait", {"job_id": job_id}))[1][
                             "output"
                         ].count("promoted once") == 1
@@ -983,6 +1000,7 @@ class TestMCPServer:
                         ].isError
                         # Cancel the HTTP request itself, then retrieve the job
                         # through the independent initialized SDK connection.
+                        release = tmp_path / "disconnected-release"
                         disconnected = asyncio.create_task(
                             http.post(
                                 "/mcp/" + secret,
@@ -997,7 +1015,10 @@ class TestMCPServer:
                                         "name": "python",
                                         "arguments": {
                                             "workspace_id": "main",
-                                            "code": "import time; from pathlib import Path; time.sleep(.5); Path('disconnected.txt').write_text('once')",
+                                            "code": _job_until(
+                                                release,
+                                                "Path('disconnected.txt').write_text('once')",
+                                            ),
                                         },
                                     },
                                 },
@@ -1016,6 +1037,7 @@ class TestMCPServer:
                         disconnected.cancel()
                         with pytest.raises(asyncio.CancelledError):
                             await disconnected
+                        release.touch()
                         assert (await call("job_wait", {"job_id": job_id}))[1][
                             "state"
                         ] == "done"
